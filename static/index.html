@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LiveRAG — Hybrid Search & Eval Lab</title>
+  <style>
+    :root {
+      --bg: #090d16; --panel: #111827; --card: #182235; --border: #26344f;
+      --text: #e5e7eb; --muted: #9ca3af; --accent: #38bdf8; --green: #34d399;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+    .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    header { display: flex; justify-content: space-between; align-items: center; background: var(--panel); padding: 14px 18px; border-radius: 12px; border: 1px solid var(--border); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    h2 { margin: 0 0 10px 0; font-size: 15px; color: var(--accent); }
+    input, select { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+    button { background: #0284c7; color: white; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.green { background: #059669; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 7px 8px; text-align: left; }
+    th { color: var(--muted); font-weight: 600; }
+    .hit { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-top: 8px; font-size: 13px; }
+    .small { font-size: 12px; color: var(--muted); }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div><strong>LiveRAG — Incremental Hybrid Search & Eval Engine</strong><div class="small" id="statusLine">Loading status...</div></div>
+      <div class="row" style="margin:0">
+        <button onclick="runDemoSync()">Simulate Changing Index Sync</button>
+        <button class="green" onclick="runEvals()">Run 4-Mode Benchmark</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="panel">
+        <h2>1. Two-Stage Hybrid Search & Personalization</h2>
+        <div class="row">
+          <input id="qInput" style="flex:1" value="async web microservice trainee working with relational tables" />
+          <select id="modeSel">
+            <option value="hybrid_reranked">Hybrid RRF + Reranker</option>
+            <option value="hybrid_rrf">Hybrid RRF</option>
+            <option value="vector">Vector Only</option>
+            <option value="bm25">BM25 Only</option>
+          </select>
+        </div>
+        <div class="row">
+          <input id="locPref" placeholder="Preferred location (e.g. Bengaluru)" />
+          <select id="wmPref">
+            <option value="">Any work mode</option>
+            <option value="remote">Remote</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="onsite">Onsite</option>
+          </select>
+          <button onclick="doSearch()">Search</button>
+        </div>
+        <div id="searchMeta" class="small"></div>
+        <div id="searchHits"></div>
+      </div>
+
+      <div class="panel">
+        <h2>2. Citation-Grounded RAG Answer</h2>
+        <div class="row">
+          <input id="ragInput" style="flex:1" value="Which startups focus on RAG evaluations and preventing hallucinations?" />
+          <button onclick="doRag()">Ask RAG</button>
+        </div>
+        <div id="ragOut" class="small">Ask a question to inspect grounded output + citations.</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>3. Automated Evaluation Benchmark (Golden Set: 16 Queries) & Sync Telemetry</h2>
+      <div id="syncOut" class="small">Click "Simulate Changing Index Sync" to see hash-diff skips/updates/inserts.</div>
+      <div id="evalOut" style="margin-top:10px" class="small">Click "Run 4-Mode Benchmark" to measure Recall@5, MRR@10, NDCG@5, and p95 latency.</div>
+    </div>
+  </div>
+
+  <script>
+    function esc(v) { return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+    async function loadHealth() {
+      const r = await fetch("/health"); const d = await r.json();
+      document.getElementById("statusLine").textContent =
+        `Active docs: ${d.active_docs} | Chunks: ${d.total_chunks} | Sync runs: ${d.sync_runs} | Gemini: ${d.gemini_configured ? "Connected" : "Local Semantic + Extractive Fallback"}`;
+    }
+
+    async function doSearch() {
+      const r = await fetch("/search", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          query: document.getElementById("qInput").value,
+          mode: document.getElementById("modeSel").value,
+          preferred_location: document.getElementById("locPref").value,
+          preferred_work_mode: document.getElementById("wmPref").value,
+          top_k: 5
+        })
+      });
+      const d = await r.json();
+      document.getElementById("searchMeta").textContent = `Mode: ${d.mode} | Latency: ${d.latency_ms} ms`;
+      document.getElementById("searchHits").innerHTML = d.hits.map((h, i) => `
+        <div class="hit">
+          <b>#${i+1} [${esc(h.external_id)}] ${esc(h.title)}</b>
+          <div class="small">${esc(h.location)} (${esc(h.work_mode)}) • Score: ${esc(h.final_score)} • BM25 rank #${esc(h.bm25_rank)} • Vector rank #${esc(h.vector_rank)} • Rerank boost +${esc(h.rerank_boost)}</div>
+          <div style="margin-top:4px">${esc(h.snippet)}</div>
+        </div>
+      `).join("");
+    }
+
+    async function doRag() {
+      document.getElementById("ragOut").textContent = "Retrieving and generating grounded answer...";
+      const r = await fetch("/rag/query", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ question: document.getElementById("ragInput").value, top_k: 4 })
+      });
+      const d = await r.json();
+      const cites = (d.result.citations || []).map(c => `<li><b>[${esc(c.external_id)}] ${esc(c.title)}</b>: "${esc(c.quote)}"</li>`).join("");
+      document.getElementById("ragOut").innerHTML = `
+        <div class="hit">
+          <div><b>Mode:</b> ${esc(d.generation_mode)} | <b>Retrieval:</b> ${esc(d.retrieval_latency_ms)} ms | <b>Total:</b> ${esc(d.total_latency_ms)} ms</div>
+          <p>${esc(d.result.answer)}</p>
+          <b>Citations:</b><ul>${cites}</ul>
+        </div>`;
+    }
+
+    async function runDemoSync() {
+      const r = await fetch("/index/sync-demo-delta", { method: "POST" });
+      const d = await r.json();
+      document.getElementById("syncOut").innerHTML =
+        `<b>Incremental Sync Complete (${esc(d.duration_ms)} ms):</b> Inserted: <b>${esc(d.inserted)}</b> | Updated: <b>${esc(d.updated)}</b> | Unchanged Skipped: <b>${esc(d.unchanged_skipped)}</b> | Deactivated: <b>${esc(d.deactivated)}</b> | Active Docs: <b>${esc(d.total_active_docs)}</b>`;
+      loadHealth();
+    }
+
+    async function runEvals() {
+      document.getElementById("evalOut").textContent = "Running 4-mode retrieval + RAG benchmark...";
+      const r = await fetch("/eval/run", { method: "POST" });
+      const d = await r.json();
+      const rows = d.retrieval_comparison.map(m => `
+        <tr>
+          <td><b>${esc(m.mode)}</b></td>
+          <td>${(m.recall_at_5 * 100).toFixed(1)}%</td>
+          <td>${m.mrr_at_10.toFixed(3)}</td>
+          <td>${m.ndcg_at_5.toFixed(3)}</td>
+          <td>${m.p50_latency_ms} ms</td>
+          <td>${m.p95_latency_ms} ms</td>
+        </tr>`).join("");
+      document.getElementById("evalOut").innerHTML = `
+        <div><b>RAG Faithfulness:</b> ${(d.rag_faithfulness_rate*100).toFixed(1)}% | <b>Citation Validity:</b> ${(d.rag_citation_validity_rate*100).toFixed(1)}% | <b>JSON Schema Pass:</b> ${(d.rag_json_schema_pass_rate*100).toFixed(1)}%</div>
+        <table><thead><tr><th>Mode</th><th>Recall@5</th><th>MRR@10</th><th>NDCG@5</th><th>p50</th><th>p95</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    loadHealth();
+  </script>
+</body>
+</html>
